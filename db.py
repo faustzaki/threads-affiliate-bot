@@ -34,6 +34,17 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
+    # kolom tambahan (DB lama maupun baru)
+    cur.execute("PRAGMA table_info(affiliate_catalog)")
+    cols = {r[1] for r in cur.fetchall()}
+    for col, typ in {
+        "image_prompt": "TEXT",
+        "image_status": "TEXT DEFAULT 'perlu_gambar'",
+        "caption": "TEXT",
+        "tema": "TEXT DEFAULT 'fashion'",
+    }.items():
+        if col not in cols:
+            cur.execute(f"ALTER TABLE affiliate_catalog ADD COLUMN {col} {typ}")
     conn.commit()
     conn.close()
 
@@ -49,7 +60,8 @@ def add_catalog_item(product_name: str, price: str, highlights: str, affiliate_l
     conn.close()
     return cid
 
-def get_next_product_to_post() -> dict:
+def get_next_product_to_post(only_ids=None) -> dict:
+    """Produk giliran berikutnya. only_ids: batasi ke produk yang siap post."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
@@ -57,9 +69,9 @@ def get_next_product_to_post() -> dict:
     FROM affiliate_catalog
     WHERE affiliate_link IS NOT NULL AND affiliate_link != ''
     ORDER BY post_count ASC, last_posted_at ASC
-    LIMIT 1
     """)
-    row = cur.fetchone()
+    row = next((r for r in cur.fetchall()
+                if only_ids is None or r[0] in only_ids), None)
     conn.close()
     if row:
         return {

@@ -467,9 +467,11 @@ def cmd_post(product_id=None, text_only=True, dry_run=False):
         notifier.notify_posted(
             post_no=prop_id, post_type="affiliate",
             product=name, price=price,
-            has_image=bool(image_path), link_in_reply=True,
+            has_image=bool(image_path), link_in_reply=bool(result.reply_ok),
             threads_url=result.url,
         )
+        if result.reply_ok is False:
+            notifier.notify_reply_failed(prop_id, link, result.url)
         print("[✓] Sukses + notif terkirim")
         return 0
 

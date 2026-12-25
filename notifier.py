@@ -7,37 +7,68 @@ Format dirancang biar lo bisa baca cepat di HP tanpa buka laptop:
 - Unknown: tau harus cek manual (JANGAN retry)
 """
 
+import html
 import json
+import re
+import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone, timedelta
 
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, THREADS_USERNAME
 
 WIB = timezone(timedelta(hours=7))
 
 
-def _send(text):
+def esc(value):
+    """Escape teks dinamis (caption, error) biar gak ditolak parser HTML Telegram."""
+    return html.escape(str(value if value is not None else ""), quote=False)
+
+
+def _err(value):
+    """Pesan error: dipotong dulu (error Playwright bisa ribuan karakter)."""
+    return esc(str(value)[:500])
+
+
+def _plain(text):
+    return html.unescape(re.sub(r"</?(?:b|i|code|a)(?:\s[^>]*)?>", "", text))
+
+
+def _send(text, attempts=3):
+    """Kirim ke Telegram. Return True HANYA kalau Telegram bilang ok."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[notifier] Telegram belum dikonfigurasi")
         return False
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = json.dumps({
+    payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    }).encode()
+    }
 
-    try:
-        req = urllib.request.Request(url, data=payload,
-                                     headers={"Content-Type": "application/json"})
-        r = urllib.request.urlopen(req, timeout=20)
-        return json.loads(r.read().decode()).get("ok", False)
-    except Exception as e:
-        print(f"[notifier] gagal kirim: {e}")
-        return False
+    for i in range(attempts):
+        try:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode()).get("ok", False)
+        except urllib.error.HTTPError as e:
+            print(f"[notifier] ditolak Telegram: HTTP {e.code}")
+            if e.code == 400 and "parse_mode" in payload:
+                # format HTML ditolak -> kirim sebagai teks polos
+                del payload["parse_mode"]
+                payload["text"] = _plain(text)[:4000]
+                continue
+            if e.code < 500 and e.code != 429:
+                return False
+        except Exception as e:
+            print(f"[notifier] gagal kirim: {type(e).__name__}")
+        if i < attempts - 1:
+            time.sleep(2 * (i + 1))
+    return False
 
 
 def _now():
@@ -56,9 +87,9 @@ def notify_posted(post_no, post_type, caption_preview="", product=None,
     if post_type == "affiliate":
         lines.append(f"📝 Tipe     : <b>Affiliate</b>")
         if product:
-            lines.append(f"🛍️ Produk   : {product}")
+            lines.append(f"🛍️ Produk   : {esc(product)}")
         if price:
-            lines.append(f"💰 Harga    : {price}")
+            lines.append(f"💰 Harga    : {esc(price)}")
     else:
         lines.append(f"📝 Tipe     : <b>Random</b>")
         if caption_preview:
@@ -80,8 +111,8 @@ def notify_failed(post_no, post_type, error, product=None, image_path=None):
     lines = [f"❌ <b>POST #{post_no} GAGAL</b>", ""]
     lines.append(f"📝 Tipe     : {'Affiliate' if post_type=='affiliate' else 'Random'}")
     if product:
-        lines.append(f"🛍️ Produk   : {product}")
-    lines.append(f"⚠️ Error    : {error}")
+        lines.append(f"🛍️ Produk   : {esc(product)}")
+    lines.append(f"⚠️ Error    : {_err(error)}")
     if image_path:
         lines.append(f"🖼️ Gambar   : {image_path.split('/')[-1] if '/' in image_path else image_path}")
     lines.append(f"⏰ Waktu    : {_now()}")
@@ -98,14 +129,31 @@ def notify_unknown(post_no, post_type, error, product=None):
     lines = [f"⚠️ <b>POST #{post_no} STATUS TIDAK PASTI</b>", ""]
     lines.append(f"📝 Tipe     : {'Affiliate' if post_type=='affiliate' else 'Random'}")
     if product:
-        lines.append(f"🛍️ Produk   : {product}")
-    lines.append(f"🔍 Masalah  : {error}")
+        lines.append(f"🛍️ Produk   : {esc(product)}")
+    lines.append(f"🔍 Masalah  : {_err(error)}")
     lines.append(f"⏰ Waktu    : {_now()}")
     lines.append("")
     lines.append("🚨 <b>JANGAN AUTO-RETRY</b>")
     lines.append("Post mungkin sudah terkirim. Cek dulu di Threads:")
-    lines.append("https://www.threads.com/@bifrost333")
+    lines.append(f"https://www.threads.com/@{THREADS_USERNAME}")
     return _send("\n".join(lines))
+
+
+def notify_reply_failed(post_no, reply_text, threads_url=None):
+    """Post utama sukses, tapi link affiliate di reply belum terkonfirmasi."""
+    lines = [
+        f"🔗 <b>POST #{post_no}: LINK DI REPLY BELUM TERKONFIRMASI</b>", "",
+        "Post utama udah tayang, tapi reply link-nya gak kelihatan.",
+        "Cek dulu. Kalau memang gak ada, tempel manual:", "",
+        f"<code>{esc(reply_text)}</code>", "",
+        esc(threads_url or f"https://www.threads.com/@{THREADS_USERNAME}"),
+    ]
+    return _send("\n".join(lines))
+
+
+def notify_missed(detail):
+    """Jadwal yang akhirnya gak jalan / gak bisa dipastikan."""
+    return _send(f"🚨 <b>JADWAL PERLU DICEK</b>\n\n{esc(detail)}\n\n⏰ {_now()}")
 
 
 def notify_quality_rejected(post_no, post_type, reasons):
@@ -114,7 +162,7 @@ def notify_quality_rejected(post_no, post_type, reasons):
     lines.append(f"📝 Tipe     : {'Affiliate' if post_type=='affiliate' else 'Random'}")
     lines.append("")
     for r in reasons[:5]:
-        lines.append(f"❌ {r}")
+        lines.append(f"❌ {esc(r)}")
     lines.append(f"\n⏰ {_now()}")
     lines.append("\n👉 <i>Caption perlu direvisi dulu</i>")
     return _send("\n".join(lines))

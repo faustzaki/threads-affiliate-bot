@@ -40,6 +40,8 @@ from datetime import datetime, timezone, timedelta
 
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, NINEROUTER_URL, NINEROUTER_KEY, DEFAULT_MODEL
 
+from db import init_db, get_next_product_to_post
+
 import angle_picker
 import image_pool
 import notifier
@@ -69,6 +71,9 @@ SKIP_CHANCE = 0.10
 # Auto-post threshold: text-only yang skornya bagus langsung posting
 AUTO_POST_MIN_SCORE = 90
 AUTO_POST_MAX_AI = 0
+
+# Percobaan posting per approval (cuma buat gagal SEBELUM klik Post)
+POST_ATTEMPTS = 2
 
 
 def pick_mode(avoid_repeat=None):
@@ -152,9 +157,10 @@ def already_ran_today(slot):
     cur = conn.cursor()
     cur.execute("""
         SELECT id, status FROM cron_proposals
-        WHERE lower(slot) = lower(?)
+        WHERE (lower(slot) = lower(?) OR lower(slot) LIKE lower(?) || '|%')
+          AND status != 'failed'
           AND date(created_at, '+7 hours') = date('now', '+7 hours')
-    """, (slot,))
+    """, (slot, slot))
     row = cur.fetchone()
     conn.close()
     return row
@@ -184,6 +190,15 @@ def save_proposal(slot, opt1, opt2, reply1=None, reply2=None,
     return pid
 
 
+def move_status(pid, dari, ke):
+    """Ubah status cuma kalau status sekarang `dari` (gak nimpa proses lain)."""
+    conn = get_db()
+    conn.execute("UPDATE cron_proposals SET status = ? WHERE id = ? AND status = ?",
+                 (ke, pid, dari))
+    conn.commit()
+    conn.close()
+
+
 def get_pending():
     conn = get_db()
     cur = conn.cursor()
@@ -201,21 +216,19 @@ def get_pending():
 # GENERATE TEKS
 # ─────────────────────────────────────────────────────────────
 
-def generate_text(slot, mode, dna):
-    """Generate caption via LLM dengan DNA style."""
+def generate_text(slot, mode, dna, prod=None):
+    """Generate caption via LLM dengan DNA style. prod wajib buat affiliate."""
     theme = angle_picker.theme_for_day()
     angles = angle_picker.pick_angles(slot, n=2, prefer_theme=theme, verbose=False)
 
     if not angles:
-        return None
+        return None, prod
 
     angle_desc = " | ".join(a[1] for a in angles)
 
     if mode == "affiliate":
-        from db import get_next_product_to_post
-        prod = get_next_product_to_post()
         if not prod:
-            return None
+            return None, None
 
         prompt = f"""Kamu content creator Threads Indonesia yang jujur dan santai.
 
@@ -357,7 +370,9 @@ def cmd_fallback_status():
 # SIKLUS UTAMA
 # ─────────────────────────────────────────────────────────────
 
-def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
+def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False,
+              no_skip=False):
+    init_db()
     slot_norm = "siang" if slot.lower().startswith("s") else "malam"
 
     print(f"\n{'='*65}")
@@ -368,7 +383,7 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
     # auto_slot = dipanggil cron_wrapper yang udah ngatur jadwal sendiri,
     # jadi gak perlu cek per-slot (bisa 2-3 post sehari)
     if not force and not auto_slot:
-        existing = already_ran_today(slot)
+        existing = already_ran_today(slot_norm)
         if existing:
             print(f"[skip] Slot {slot} udah jalan hari ini (ID {existing[0]}, status {existing[1]})")
             return 0
@@ -379,7 +394,7 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
         print(f"[recovery] {n} post nyangkut -> publish_unknown")
 
     # SKIP acak 10% — biar gak keliatan robot
-    if not force and should_skip():
+    if not force and not no_skip and should_skip():
         print(f"[skip] Skip acak (10% chance) — hari ini gak posting {slot}")
         return 0
 
@@ -392,10 +407,12 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
     # GATE STOK — cek apa yang boleh jalan
     try:
         import cek_stok as _stok
-        allowed = _stok.allowed_modes()
+        _stok.sync_to_pool()          # gambar baru di STOK/ -> pool
+        stock = _stok.get_stock()
+        allowed = _stok.allowed_modes(stock)
     except Exception as e:
         print(f"[gate] gagal cek stok: {e} -> anggap text_only aja")
-        allowed = ["text_only"]
+        stock, allowed = None, ["text_only"]
 
     if mode not in allowed:
         print(f"[gate] mode '{mode}' gak boleh (stok kosong) -> fallback ke text_only")
@@ -410,8 +427,20 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
 
     # pilih gambar kalau mode butuh
     image_path = None
-    if mode == "random_image":
-        picked = image_pool.pick_next(slot=slot_norm, kind="random")
+    prod = None
+    if mode == "affiliate":
+        ready = {p["id"] for p in stock["affiliate"]["produk"] if p["ready_affiliate"]}
+        prod = get_next_product_to_post(only_ids=ready)
+        picked = image_pool.pick_next(slot=str(prod["id"]), kind="affiliate") if prod else None
+        if picked:
+            image_path = picked["path"]
+            print(f"[gambar] {picked['rel']} (used {picked['used']}x)")
+        else:
+            print("[gambar] gak ada produk + gambar yang siap -> fallback text-only")
+            mode, prod = "text_only", None
+    elif mode == "random_image":
+        # caption dibuat LLM di bawah, jadi sidecar gak wajib punya caption
+        picked = image_pool.pick_next(slot=slot_norm, kind="random", need_caption=False)
         if picked:
             image_path = picked["path"]
             print(f"[gambar] {picked['rel']} (used {picked['used']}x)")
@@ -422,10 +451,10 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
     # generate
     print(f"[gen] generate caption...")
     try:
-        opts, prod = generate_text(slot_norm, mode, dna)
+        opts, prod = generate_text(slot_norm, mode, dna, prod)
     except Exception as e:
         print(f"[error] generate gagal: {e}")
-        opts, prod = None, None
+        opts = None
 
     # FALLBACK: kalau LLM mati, pakai caption manual dari file
     if not opts:
@@ -439,9 +468,6 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
                 "Cek: <code>curl http://127.0.0.1:20128/v1/models</code>"
             )
             return 1
-        if mode == "affiliate":
-            from db import get_next_product_to_post
-            prod = get_next_product_to_post()
 
     opt1 = (opts.get("opt1") or "").strip()
     opt2 = (opts.get("opt2") or "").strip()
@@ -523,8 +549,12 @@ def run_cycle(slot="Siang", force=False, force_approval=False, auto_slot=False):
                         image_path, mode)
 
     # kirim Telegram
-    send_approval(pid, slot_norm, mode, opt1, opt2, q1, q2, ai1, ai2,
-                  prod, image_path, dna)
+    if not send_approval(pid, slot_norm, mode, opt1, opt2, q1, q2, ai1, ai2,
+                         prod, image_path, dna):
+        # draft yang gak pernah sampai ke lo = miss. Tutup, biar cron bikin ulang.
+        move_status(pid, pg.STATUS_PENDING, pg.STATUS_FAILED)
+        print(f"\n[error] Draft {pid} GAGAL terkirim ke Telegram")
+        return 1
 
     print(f"\n[✓] Proposal ID {pid} terkirim ke Telegram")
     return 0
@@ -545,33 +575,33 @@ def send_approval(pid, slot, mode, opt1, opt2, q1, q2, ai1, ai2,
     ]
 
     if prod:
-        lines.append(f"🛍️ <b>{prod['name']}</b> — {prod['price']}")
+        lines.append(f"🛍️ <b>{notifier.esc(prod['name'])}</b> — {notifier.esc(prod['price'])}")
         lines.append("")
 
     if image_path:
-        lines.append(f"🖼️ Gambar: <code>{Path(image_path).name}</code>")
+        lines.append(f"🖼️ Gambar: <code>{notifier.esc(Path(image_path).name)}</code>")
         lines.append("")
 
     # opsi 1
     badge1 = "✅" if q1.passed else "❌"
     lines.append(f"1️⃣ <b>Opsi 1</b> {badge1} <i>({q1.score}/100 · AI {ai1})</i>")
-    lines.append(f"<code>{opt1}</code>")
+    lines.append(f"<code>{notifier.esc(opt1)}</code>")
     lines.append("")
 
     # opsi 2
     badge2 = "✅" if q2.passed else "❌"
     lines.append(f"2️⃣ <b>Opsi 2</b> {badge2} <i>({q2.score}/100 · AI {ai2})</i>")
-    lines.append(f"<code>{opt2}</code>")
+    lines.append(f"<code>{notifier.esc(opt2)}</code>")
     lines.append("")
 
     if prod:
-        lines.append(f"🔗 Link (masuk reply): {prod['link']}")
+        lines.append(f"🔗 Link (masuk reply): {notifier.esc(prod['link'])}")
         lines.append("")
 
     lines.append("👉 Balas <code>post 1</code> atau <code>post 2</code>")
     lines.append("👉 Atau <code>skip</code> buat buang draft ini")
 
-    notifier._send("\n".join(lines))
+    return notifier._send("\n".join(lines))
 
 
 # ─────────────────────────────────────────────────────────────
@@ -579,6 +609,7 @@ def send_approval(pid, slot, mode, opt1, opt2, q1, q2, ai1, ai2,
 # ─────────────────────────────────────────────────────────────
 
 def post_selected(option_num):
+    init_db()
     row = get_pending()
     if not row:
         print("[!] Gak ada draft pending")
@@ -619,10 +650,23 @@ def post_selected(option_num):
         return post_to_threads(main_text=text, reply_text=reply,
                                image_path=image_path)
 
-    result = pg.safe_publish(pid, do_post, post_type, image_path)
+    def do_post_retry():
+        # retry HANYA kalau pasti gagal sebelum klik Post
+        for i in range(POST_ATTEMPTS):
+            result = do_post()
+            if result.kind != PostResult.FAILED:
+                break
+            print(f"[retry] percobaan {i + 1}/{POST_ATTEMPTS} gagal: {result.message}")
+        return result
+
+    result = pg.safe_publish(pid, do_post_retry, post_type, image_path)
     print(f"[hasil] {result}")
 
     # notif
+    if image_path and result.kind == PostResult.UNKNOWN:
+        # mungkin udah tayang -> anggap kepakai, biar gambarnya gak kepost 2x
+        image_pool.mark_used(image_path)
+
     if result.kind == PostResult.POSTED:
         if image_path:
             image_pool.mark_used(image_path, result.url)
@@ -633,13 +677,13 @@ def post_selected(option_num):
                 print(f"[arsip] gambar {reason}")
         if post_type == "affiliate":
             # update rotasi katalog
-            from db import mark_product_posted
             conn = sqlite3.connect(DB_PATH, timeout=30)
             cur = conn.cursor()
             cur.execute("""UPDATE affiliate_catalog
                            SET post_count = post_count + 1,
                                last_posted_at = CURRENT_TIMESTAMP
-                           WHERE instr(?, affiliate_link) > 0""", (reply,))
+                           WHERE affiliate_link != ''
+                             AND instr(?, affiliate_link) > 0""", (reply,))
             conn.commit()
             conn.close()
 
@@ -647,12 +691,16 @@ def post_selected(option_num):
             post_no=pid, post_type=post_type,
             caption_preview=text,
             has_image=bool(image_path),
-            link_in_reply=bool(reply),
+            link_in_reply=bool(result.reply_ok),
             threads_url=result.url,
         )
+        if result.reply_ok is False:
+            notifier.notify_reply_failed(pid, reply, result.url)
         return 0
 
     elif result.kind == PostResult.FAILED:
+        # balikin ke pending: lo tinggal balas "post N" lagi
+        move_status(pid, pg.STATUS_FAILED, pg.STATUS_PENDING)
         notifier.notify_failed(pid, post_type, result.message,
                                image_path=image_path)
         return 1
@@ -792,12 +840,14 @@ def main():
     if args[0] == "--force":
         slot = args[1] if len(args) > 1 else "Siang"
         return run_cycle(slot, force=True, force_approval="--approval" in args,
-                         auto_slot="--auto-slot" in args)
+                         auto_slot="--auto-slot" in args,
+                         no_skip="--no-skip" in args)
 
     slot = args[0]
     force = "--force" in args
     return run_cycle(slot, force=force, force_approval="--approval" in args,
-                     auto_slot="--auto-slot" in args)
+                     auto_slot="--auto-slot" in args,
+                         no_skip="--no-skip" in args)
 
 
 if __name__ == "__main__":

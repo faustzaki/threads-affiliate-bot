@@ -26,15 +26,20 @@ Cara pakai:
 
 import argparse
 import json
+import os
 import random
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+from file_lock import file_lock, LockBusy
+
 BASE_DIR = Path(__file__).resolve().parent
 WIB = timezone(timedelta(hours=7))
 STATE_FILE = BASE_DIR / "data" / "jitter_state.json"
+DB_PATH = BASE_DIR / "affiliate_content.db"
 
 # ── Konfigurasi ──────────────────────────────────────────────
 # Peluang jumlah post per hari
@@ -48,6 +53,8 @@ N_POST_WEIGHTS = {
 JAM_MULAI = 9 * 60      # 09:00
 JAM_SELESAI = 22 * 60 + 30   # 22:30
 JEDA_MINIMAL = 180      # minimal 3 jam antar post
+MAKS_PERCOBAAN = 3      # percobaan per jadwal, kalau pasti belum ada yang kepost
+TIMEOUT_POST = 900      # detik
 
 # Window buat cron ngecek (biar gak jalan tengah malem)
 CEK_MULAI = 8 * 60
@@ -69,8 +76,106 @@ def load_state():
 
 def save_state(s):
     STATE_FILE.parent.mkdir(exist_ok=True)
-    STATE_FILE.write_text(json.dumps(s, indent=2, ensure_ascii=False),
-                          encoding="utf-8")
+    # tulis ke file sementara dulu, biar state gak rusak kalau mati di tengah
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+# ─────────────────────────────────────────────────────────────
+# AMAN DICOBA ULANG?
+# ─────────────────────────────────────────────────────────────
+
+def id_terakhir():
+    """ID proposal terakhir di DB (0 kalau DB/tabel belum ada)."""
+    if not DB_PATH.exists():
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        return conn.execute("SELECT COALESCE(MAX(id), 0) FROM cron_proposals").fetchone()[0]
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e):
+            return 0
+        raise
+    finally:
+        conn.close()
+
+
+def aman_diulang(id_sebelum, slot):
+    """
+    True cuma kalau DB membuktikan jadwal ini belum menghasilkan apa-apa:
+    gak ada proposal baru, atau semuanya 'failed' (gagal sebelum klik Post).
+    Kode keluar proses gak dipercaya: crash SETELAH posting juga bukan 0.
+    """
+    if not DB_PATH.exists():
+        return True
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM cron_proposals "
+                "WHERE id > ? AND lower(slot) LIKE ? AND status != 'failed'",
+                (id_sebelum, slot.lower() + "|%")).fetchone()[0]
+        finally:
+            conn.close()
+        return n == 0
+    except sqlite3.OperationalError as e:
+        return "no such table" in str(e)
+
+
+def lapor(pesan):
+    print(f"[lapor] {pesan}")
+    try:
+        import notifier
+        return notifier.notify_missed(pesan)
+    except Exception as e:
+        print(f"[lapor] gagal kirim: {e}")
+        return False
+
+
+def belum_selesai(plan):
+    selesai = {d["idx"] for d in plan["done"]}
+    return [(i, t) for i, t in enumerate(plan["targets"], 1) if i not in selesai]
+
+
+def catat_hasil(plan, idx, target, rc, id_sebelum, slot):
+    """Tentuin nasib satu jadwal: selesai, coba lagi nanti, atau menyerah."""
+    plan.pop("running", None)
+    jam = fmt_menit(target)
+    entry = {"idx": idx, "target": target,
+             "ran_at": datetime.now(WIB).isoformat(), "rc": rc}
+
+    if rc == 0:
+        plan["done"].append(entry)
+    elif not aman_diulang(id_sebelum, slot):
+        plan["done"].append({**entry, "hasil": "perlu_dicek"})
+        if rc != 3:   # 3 = publish_unknown, scheduler_v2 udah ngirim notif
+            lapor(f"Jadwal {jam} berhenti gak normal dan post/draft-nya mungkin udah "
+                  f"terkirim. Gak diulang biar gak dobel. Cek Threads & Telegram.")
+    else:
+        attempts = plan.setdefault("attempts", {})
+        n = attempts[str(idx)] = attempts.get(str(idx), 0) + 1
+        if n >= MAKS_PERCOBAAN:
+            plan["done"].append({**entry, "hasil": "gagal"})
+            lapor(f"Jadwal {jam} gagal {n}x, gak ada yang kepost. Cek log.")
+        else:
+            print(f"[retry] jadwal {jam} gagal ({n}/{MAKS_PERCOBAAN}), "
+                  f"dicoba lagi di cron berikutnya")
+
+
+def lapor_kemarin(state, today):
+    """Kasih tau kalau hari terakhir sebelum ini masih punya jadwal yang gak jalan."""
+    lama = [k for k in state if k < today]
+    if not lama:
+        return
+    hari = max(lama)
+    plan = state[hari]
+    sisa = [fmt_menit(t) for _, t in belum_selesai(plan)]
+    if sisa and not plan.get("dilaporkan"):
+        if lapor(f"Jadwal {hari} yang gak tuntas: {', '.join(sisa)}. "
+                 f"Biasanya karena PC mati atau cron berhenti."):
+            plan["dilaporkan"] = True
+            save_state(state)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -131,6 +236,15 @@ def sync_notion(direction="pull", quiet=False):
 
 
 def main():
+    try:
+        with file_lock("cron"):
+            return _main()
+    except LockBusy:
+        print("[lock] cron_wrapper lain masih jalan, skip")
+        return 0
+
+
+def _main():
     ap = argparse.ArgumentParser(description="Penentu jadwal harian acak")
     ap.add_argument("--plan", action="store_true", help="Lihat rencana hari ini")
     ap.add_argument("--replan", action="store_true", help="Bikin rencana baru")
@@ -167,8 +281,13 @@ def main():
             print(f"\n  {'#':>2}  {'Jam':>6}  {'Status':10}")
             print(f"  {'-'*24}")
             for i, t in enumerate(plan["targets"], 1):
-                done = i <= len(plan["done"])
-                status = "✅ udah" if done else "⏳ nunggu"
+                done = next((d for d in plan["done"] if d["idx"] == i), None)
+                gagal = (plan.get("attempts") or {}).get(str(i), 0)
+                if done:
+                    status = {"gagal": "❌ gagal", "perlu_dicek": "⚠️ cek manual"
+                              }.get(done.get("hasil"), "✅ udah")
+                else:
+                    status = f"🔁 diulang ({gagal}x gagal)" if gagal else "⏳ nunggu"
                 print(f"  {i:>2}  {fmt_menit(t):>6}  {status}")
         print(f"\n  Window posting: {fmt_menit(JAM_MULAI)} - {fmt_menit(JAM_SELESAI)}")
         print(f"  Jeda minimal  : {JEDA_MINIMAL} menit")
@@ -180,6 +299,16 @@ def main():
         print(f"[{fmt_menit(current_min)}] di luar window ({fmt_menit(CEK_MULAI)}-{fmt_menit(CEK_SELESAI)}), skip")
         return 0
 
+    lapor_kemarin(state, today)
+
+    # ── run sebelumnya mati di tengah (PC mati / proses di-kill)? ──
+    if plan.get("running"):
+        r0 = plan["running"]
+        print(f"[recovery] jadwal ke-{r0['idx']} terputus di tengah jalan")
+        catat_hasil(plan, r0["idx"], r0["target"], "terputus",
+                    r0["id_sebelum"], r0["slot"])
+        save_state(state)
+
     # ── libur? ──
     if plan["n"] == 0 and not args.force:
         print(f"[{fmt_menit(current_min)}] hari ini LIBUR (rencana 0 post)")
@@ -187,10 +316,7 @@ def main():
 
     # ── cek tiap target ──
     ran = 0
-    for i, target in enumerate(plan["targets"], 1):
-        if i <= len(plan["done"]):
-            continue   # udah jalan
-
+    for i, target in belum_selesai(plan):
         if not args.force and current_min < target:
             continue   # belum waktunya
 
@@ -200,31 +326,42 @@ def main():
         print(f"\n[{fmt_menit(current_min)}] ▶ POST KE-{i} dari {plan['n']} "
               f"(target {fmt_menit(target)}, slot {slot})")
 
-        r = subprocess.run(
-            [sys.executable, str(BASE_DIR / "scheduler_v2.py"), slot, "--auto-slot"],
-            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=900
-        )
-        print(r.stdout)
-        if r.returncode != 0 and r.stderr:
-            print("STDERR:", r.stderr[-800:])
+        cmd = [sys.executable, str(BASE_DIR / "scheduler_v2.py"), slot, "--auto-slot"]
+        if (plan.get("attempts") or {}).get(str(i)):
+            cmd.append("--no-skip")   # percobaan ulang jangan kena skip acak
 
-        plan["done"].append({"idx": i, "target": target,
-                             "ran_at": datetime.now(WIB).isoformat(),
-                             "rc": r.returncode})
-        state[today] = plan
+        # catat dulu sebelum jalan, biar ketahuan kalau mati di tengah
+        id_sebelum = id_terakhir()
+        plan["running"] = {"idx": i, "target": target, "slot": slot,
+                           "id_sebelum": id_sebelum}
+        save_state(state)
+
+        try:
+            r = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True,
+                               text=True, encoding="utf-8", errors="replace",
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                               timeout=TIMEOUT_POST)
+            rc = r.returncode
+            print(r.stdout)
+            if rc != 0 and r.stderr:
+                print("STDERR:", r.stderr[-800:])
+        except subprocess.TimeoutExpired:
+            rc = "timeout"
+            print(f"[timeout] scheduler_v2 lewat {TIMEOUT_POST} detik, dihentikan")
+
+        catat_hasil(plan, i, target, rc, id_sebelum, slot)
         save_state(state)
         ran += 1
 
         # AUTO PUSH: kirim status baru ke Notion
-        if r.returncode == 0:
+        if rc == 0:
             sync_notion("push", quiet=True)
 
         if not args.force:
             break   # satu post per eksekusi, biar gak spam
 
     if ran == 0:
-        sisa = [fmt_menit(t) for i, t in enumerate(plan["targets"], 1)
-                if i > len(plan["done"])]
+        sisa = [fmt_menit(t) for _, t in belum_selesai(plan)]
         print(f"[{fmt_menit(current_min)}] nunggu. Target belum lewat: {sisa or '-'}")
 
     # cleanup state lama (7 hari)

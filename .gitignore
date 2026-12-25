@@ -17,6 +17,8 @@ data/*.db
 
 # ═══ STATE RUNTIME ═══
 data/jitter_state.json
+data/jitter_state.tmp
+data/*.lock
 data/fallback_captions.json
 data/products_inbox.json
 data/notion_config.json

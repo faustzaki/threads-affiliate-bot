@@ -158,8 +158,9 @@ def get_recent_texts(slot, lookback_days=14):
     cutoff = (datetime.now(WIB) - timedelta(days=lookback_days)).isoformat()
     cur.execute("""
         SELECT opt1_text, opt2_text FROM cron_proposals
-        WHERE lower(slot) = lower(?) AND created_at >= ?
-    """, (slot, cutoff))
+        WHERE (lower(slot) = lower(?) OR lower(slot) LIKE lower(?) || '|%')
+          AND created_at >= ?
+    """, (slot, slot, cutoff))
     texts = []
     for r in cur.fetchall():
         for t in r:

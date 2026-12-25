@@ -21,6 +21,9 @@ import sys
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
+import image_pool
+from db import init_db
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "affiliate_content.db"
 STOK = BASE_DIR / "STOK"
@@ -42,6 +45,7 @@ def count_images(folder):
 
 def get_stock():
     """Return dict berisi semua info stok."""
+    init_db()   # pastiin tabel & kolom lengkap
     conn = sqlite3.connect(DB_PATH, timeout=30)
     cur = conn.cursor()
 
@@ -55,9 +59,10 @@ def get_stock():
     products = []
     for r in cur.fetchall():
         pid, name, price, cat, link, has_cap, img_status = r
-        # hitung gambar di folder STOK
+        # hitung gambar di STOK (belum sync) + pool (udah sync, masih boleh dipakai)
         slug_dirs = list((STOK / "02-GAMBAR-AFFILIATE").glob(f"{pid}-*"))
-        n_img = sum(count_images(d) for d in slug_dirs)
+        n_img = (sum(count_images(d) for d in slug_dirs)
+                 + len(image_pool.usable_images("affiliate", pid)))
 
         products.append({
             "id": pid,
@@ -78,9 +83,9 @@ def get_stock():
     malam = count_images(STOK / "01-GAMBAR-RANDOM" / "MALAM")
 
     # pool yang udah siap
-    pool_siang = count_images(POOL / "random" / "siang")
-    pool_malam = count_images(POOL / "random" / "malam")
-    pool_aff = count_images(POOL / "affiliate")
+    pool_siang = len(image_pool.usable_images("random", "siang"))
+    pool_malam = len(image_pool.usable_images("random", "malam"))
+    pool_aff = len(image_pool.usable_images("affiliate"))
 
     return {
         "checked_at": datetime.now(WIB).isoformat(),
@@ -347,8 +352,7 @@ def main():
         n = sync_to_pool(dry_run=args.dry_run)
         print(f"\n{'[DRY] ' if args.dry_run else ''}{n} file dipindah")
         if not args.dry_run:
-            print("\nCatatan: gambar udah di pool tapi BELUM ada caption.")
-            print("Isi caption dengan: python process_inbox.py --describe")
+            print("\nCaption gambar bakal dibuatin scheduler_v2.py.")
         return 0
 
     stock = get_stock()

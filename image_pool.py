@@ -23,6 +23,7 @@ Setiap gambar punya sidecar .json berisi caption + metadata.
 
 import json
 import hashlib
+import re
 import shutil
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -124,18 +125,45 @@ def list_pool(slot=None, kind="random"):
     return out
 
 
-def pick_next(slot=None, kind="random"):
+def product_id_of(item):
+    """ID produk gambar affiliate: dari sidecar, atau nama folder '01_produk'."""
+    if item.get("product_id"):
+        return int(item["product_id"])
+    return _leading_id(Path(item["path"]).parent.name)
+
+
+def _leading_id(name):
+    m = re.match(r"\d+", str(name or ""))
+    return int(m.group(0)) if m else None
+
+
+def usable_images(kind="random", slot=None):
+    """Gambar yang belum habis jatah pakainya. Buat affiliate, slot = ID produk."""
+    limit = MAX_RANDOM_USE if kind == "random" else MAX_AFFILIATE_USE
+    items = list_pool(slot=slot if kind == "random" else None, kind=kind)
+    if kind == "affiliate" and slot is not None:
+        want = _leading_id(slot)
+        items = [i for i in items if product_id_of(i) == want]
+    return [i for i in items if i["used"] < limit]
+
+
+def pick_next(slot=None, kind="random", need_caption=None):
     """
     Pilih gambar berikutnya: yang paling jarang dipakai, dan paling lama gak dipakai.
 
     Logika sama dengan get_next_product_to_post() di db.py:
       ORDER BY used ASC, last_used ASC
 
+    slot buat affiliate = ID produk ("1" atau "01_produk").
+    need_caption: wajib punya caption di sidecar? Default: cuma buat random,
+    karena caption affiliate datang dari katalog / generator.
+
     Return: dict gambar atau None kalau pool kosong.
     """
-    items = list_pool(slot=slot, kind=kind)
-    # hanya yang punya caption (siap pakai)
-    ready = [i for i in items if i["caption"].strip()]
+    if need_caption is None:
+        need_caption = kind == "random"
+    ready = [i for i in usable_images(kind, slot)
+             if i["caption"].strip() or not need_caption]
     if not ready:
         return None
 

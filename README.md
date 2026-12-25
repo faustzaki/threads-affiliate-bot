@@ -178,6 +178,8 @@ SHOPEE_AFFILIATE_ID=11342632100
 python poster.py --login
 ```
 
+Kalau akun lo beda, isi `THREADS_USERNAME=username_lo` di `.env` (dipakai buat verifikasi post).
+
 Bakal buka browser. Login manual, session kesimpen.
 
 **3. Init database:**
@@ -213,6 +215,21 @@ python cek_stok.py
 
 ```cron
 */30 9-23 * * * cd /path/to/bot && python cron_wrapper.py
+```
+
+Kalau satu jadwal gagal:
+
+| Kondisi | Yang terjadi |
+|---|---|
+| Pasti belum kepost | Dicoba lagi di cron berikutnya, maksimal 3x, lalu lapor ke Telegram |
+| Mungkin udah kepost (timeout, crash) | **Gak diulang**, lo dikabarin buat cek manual |
+| Cron jalan dobel | Yang kedua langsung berhenti |
+| PC mati seharian | Jadwal yang kelewat dilaporin pas bot nyala lagi |
+
+**Tes** (gak nyentuh Threads / Telegram asli):
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ---

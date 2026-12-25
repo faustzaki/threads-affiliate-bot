@@ -26,6 +26,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from db import init_db
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "affiliate_content.db"
 CONFIG = BASE_DIR / "data" / "notion_config.json"
@@ -117,6 +119,7 @@ def pull():
     pages = res.get("results", [])
     print(f"\n  {len(pages)} produk di Notion\n")
 
+    init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     cur = conn.cursor()
 
@@ -193,6 +196,7 @@ def push():
         if nm:
             by_name[nm] = pg["id"]
 
+    init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     cur = conn.cursor()
     cur.execute("""SELECT product_name, post_count, caption, image_status, id
@@ -200,14 +204,9 @@ def push():
     rows = cur.fetchall()
     conn.close()
 
-    # hitung gambar dari folder STOK
-    IMG_EXT = {".jpg", ".jpeg", ".png", ".webp"}
-    def count_img(pid):
-        dirs = list((BASE_DIR / "STOK" / "02-GAMBAR-AFFILIATE").glob(f"{pid}-*"))
-        n = 0
-        for d in dirs:
-            n += len([f for f in d.rglob("*") if f.suffix.lower() in IMG_EXT])
-        return n
+    # hitung gambar: STOK (belum sync) + pool (udah sync)
+    from cek_stok import get_stock
+    n_images = {p["id"]: p["n_images"] for p in get_stock()["affiliate"]["produk"]}
 
     updated = 0
     for name, pc, caption, img_status, pid in rows:
@@ -215,7 +214,7 @@ def push():
         if not page_id:
             continue
 
-        n_img = count_img(pid)
+        n_img = n_images.get(pid, 0)
         has_cap = bool(caption)
         if pc and pc > 0:
             status = "Sudah Dipost"
@@ -251,6 +250,7 @@ def status():
     res = notion("POST", f"/databases/{NOTION_DB_ID}/query", {"page_size": 100})
     n_notion = len(res.get("results", [])) if not res.get("_error") else "ERR"
 
+    init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM affiliate_catalog")

@@ -23,6 +23,9 @@ TELEGRAM_CHAT_ID = env_data.get("TELEGRAM_ALLOWED_USERS", "")
 if "," in TELEGRAM_CHAT_ID:
     TELEGRAM_CHAT_ID = TELEGRAM_CHAT_ID.split(",")[0].strip()
 
+# Username Threads tanpa @ (buat verifikasi post & cari post yang mau dibalas)
+THREADS_USERNAME = env_data.get("THREADS_USERNAME", "bifrost333").strip().lstrip("@")
+
 # Shopee Affiliate Open API
 SHOPEE_APP_ID = env_data.get("SHOPEE_APP_ID", "")
 SHOPEE_SECRET = env_data.get("SHOPEE_SECRET", "")

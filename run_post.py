@@ -255,10 +255,12 @@ def run_affiliate(product_id=None, text_only=True, dry_run=False, caption=None):
         if image_path:
             image_pool.mark_used(image_path, result.url)
         mark_product_posted(product["id"])
+        if result.reply_ok is False:
+            notifier.notify_reply_failed(pid, product["link"], result.url)
         notifier.notify_posted(
             post_no=pid, post_type="affiliate",
             product=product["name"], price=product["price"],
-            has_image=bool(image_path), link_in_reply=True,
+            has_image=bool(image_path), link_in_reply=bool(result.reply_ok),
             threads_url=result.url,
         )
         print("[✓] Sukses + katalog diupdate")
@@ -276,8 +278,8 @@ def run_affiliate(product_id=None, text_only=True, dry_run=False, caption=None):
             mark_product_posted(product["id"])
             pg.release_claim(pid, pg.STATUS_POSTED, image_path=image_path)
             notifier.notify_posted(pid, "affiliate", product=product["name"],
-                                   price=product["price"], has_image=bool(image_path),
-                                   link_in_reply=True)
+                                   price=product["price"], has_image=bool(image_path))
+            notifier.notify_reply_failed(pid, product["link"])
             return 0
         notifier.notify_unknown(pid, "affiliate", result.message, product=product["name"])
         return 3

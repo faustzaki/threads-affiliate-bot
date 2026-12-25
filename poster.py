@@ -13,13 +13,22 @@ Status:
 - UNKNOWN: gagal SETELAH klik post -> JANGAN retry (bisa dobel)
 """
 
+import re
+import sys
 import time
-import os
 from pathlib import Path
+from urllib.parse import unquote
+
 from playwright.sync_api import sync_playwright
+
+from config import THREADS_USERNAME
+from file_lock import file_lock, LockBusy
 
 BASE_DIR = Path(__file__).resolve().parent
 SESSION_FILE = BASE_DIR / "threads_session.json"
+BASE_URL = "https://www.threads.com"
+VALID_BTNS = ["Post", "Posting", "Kirim"]
+LOCK_WAIT = 120   # detik nunggu proses posting lain selesai
 
 
 class PostResult:
@@ -27,10 +36,12 @@ class PostResult:
     FAILED = "failed"
     UNKNOWN = "unknown"
 
-    def __init__(self, kind, message="", url=None):
+    def __init__(self, kind, message="", url=None, reply_ok=None):
         self.kind = kind
         self.message = message
         self.url = url
+        # None = gak ada reply, True = link kelihatan, False = belum terkonfirmasi
+        self.reply_ok = reply_ok
 
     @property
     def ok(self):
@@ -50,12 +61,122 @@ def get_browser_args():
     ]
 
 
+def _snippet(text):
+    """
+    Potongan caption buat dicocokin di halaman. Emoji & baris baru dibuang
+    karena Threads bisa nampilin emoji sebagai gambar.
+    """
+    parts = re.split(r"[\n\u2190-\u2bff\ufe0f\U00010000-\U0010ffff]+", text[:150])
+    best = max((" ".join(p.split()) for p in parts), key=len)
+    return best[:60].strip().lower()
+
+
+# Cari permalink post yang isinya memuat snippet. Naik dari link /post/ID,
+# berhenti begitu elemennya mulai memuat post lain.
+_FIND_POST_JS = """([user, snippet]) => {
+    const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    const idOf = a => (a.getAttribute('href').match(/\\/post\\/([^/?#]+)/) || [])[1];
+    const mine = ('/@' + user + '/post/').toLowerCase();
+    for (const a of document.querySelectorAll('a[href*="/post/"]')) {
+        if (!a.getAttribute('href').toLowerCase().includes(mine)) continue;
+        const id = idOf(a);
+        for (let el = a; el && el !== document.body; el = el.parentElement) {
+            const ids = [...el.querySelectorAll('a[href*="/post/"]')].map(idOf);
+            if (ids.some(x => x !== id)) break;
+            if (norm(el.innerText).includes(snippet)) return id;
+        }
+    }
+    return null;
+}"""
+
+
+def _find_post(page, text, tries=3):
+    """
+    Cek post beneran tayang di profil.
+    Return: (tayang: bool, url atau None)
+    """
+    snippet = _snippet(text)
+    if not snippet:
+        return False, None
+    for _ in range(tries):
+        page.goto(f"{BASE_URL}/@{THREADS_USERNAME}", wait_until="domcontentloaded")
+        time.sleep(4)
+        post_id = page.evaluate(_FIND_POST_JS, [THREADS_USERNAME, snippet])
+        if post_id:
+            return True, f"{BASE_URL}/@{THREADS_USERNAME}/post/{post_id}"
+        body = " ".join(page.inner_text("body").split()).lower()
+        if snippet in body:
+            return True, None      # tayang, tapi link-nya gak kebaca
+    return False, None
+
+
+def _post_buttons(scope):
+    return [b for b in scope.locator('div[role="button"], button').all()
+            if b.inner_text().strip() in VALID_BTNS]
+
+
+def _reply_visible(page, reply_text):
+    m = re.search(r"https?://(\S+)", reply_text)
+    needle = unquote(unquote(m.group(1) if m else reply_text))[:60]
+    content = unquote(unquote(page.content().replace("&amp;", "&")))
+    return needle in content
+
+
+def _send_reply(page, post_url, reply_text):
+    """
+    Balas post tertentu dengan link. Return True cuma kalau reply-nya kelihatan.
+    Diulang hanya kalau gagal SEBELUM tombol kirim diklik (biar gak dobel).
+    """
+    for attempt in range(2):
+        clicked = False
+        try:
+            page.goto(post_url, wait_until="domcontentloaded")
+            time.sleep(3)
+            page.locator('svg[aria-label="Reply"], svg[aria-label="Balas"]'
+                         ).first.click(force=True, timeout=10000)
+            time.sleep(2)
+            page.locator('div[contenteditable="true"]').last.click(timeout=10000)
+            page.keyboard.type(reply_text, delay=10)
+            time.sleep(1)
+            btns = _post_buttons(page)
+            if not btns:
+                raise RuntimeError("tombol kirim reply tidak ditemukan")
+            clicked = True
+            btns[-1].click()
+            time.sleep(4)
+            for _ in range(3):
+                page.goto(post_url, wait_until="domcontentloaded")
+                time.sleep(3)
+                if _reply_visible(page, reply_text):
+                    print("[✓] Reply terkirim & terverifikasi")
+                    return True
+            return False
+        except Exception as e:
+            print(f"[!] Reply gagal (percobaan {attempt + 1}): {e}")
+            if clicked:
+                return False
+    return False
+
+
+def _launch(p, headless=True):
+    return p.chromium.launch(channel="chrome", headless=headless,
+                             args=get_browser_args())
+
+
 def post_to_threads(main_text, reply_text=None, image_path=None):
     """
-    Post ke Threads.
+    Post ke Threads. Cuma satu proses yang boleh posting di satu waktu.
 
     Return: PostResult (bukan bool lagi!)
     """
+    try:
+        with file_lock("post", timeout=LOCK_WAIT):
+            return _post_to_threads(main_text, reply_text, image_path)
+    except LockBusy:
+        return PostResult(PostResult.FAILED, "Proses posting lain masih jalan")
+
+
+def _post_to_threads(main_text, reply_text=None, image_path=None):
     if not SESSION_FILE.exists():
         return PostResult(PostResult.FAILED,
                           f"Session file tidak ada: {SESSION_FILE}")
@@ -73,8 +194,7 @@ def post_to_threads(main_text, reply_text=None, image_path=None):
     print(f"[*] Posting ke Threads... (gambar: {'ya' if image_path else 'tidak'})")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", headless=True,
-                                    args=get_browser_args())
+        browser = _launch(p)
         context = browser.new_context(
             storage_state=str(SESSION_FILE),
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -91,7 +211,7 @@ def post_to_threads(main_text, reply_text=None, image_path=None):
         clicked_post = False   # <- penanda paling penting
 
         try:
-            page.goto("https://www.threads.com/", wait_until="domcontentloaded")
+            page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
             time.sleep(3)
 
             # ── 1. Buka composer ──
@@ -127,29 +247,19 @@ def post_to_threads(main_text, reply_text=None, image_path=None):
             page.keyboard.type(main_text, delay=10)
             time.sleep(2)
 
-            # ── 3. Upload gambar (INI YANG DULU GAK PERNAH KEKIRIM) ──
-            if image_path and Path(image_path).exists():
-                try:
-                    file_input = page.locator('input[type="file"]')
-                    if file_input.count() > 0:
-                        file_input.first.set_input_files(str(image_path))
-                        print(f"[*] Gambar diupload: {Path(image_path).name}")
-                        # tunggu upload selesai (gambar gede butuh waktu)
-                        time.sleep(6)
-                    else:
-                        print("[!] Input file tidak ditemukan — post tanpa gambar")
-                except Exception as e:
-                    print(f"[!] Upload gambar gagal: {e} — lanjut tanpa gambar")
+            # ── 3. Upload gambar ──
+            # Gagal upload = batal posting (masih aman retry), bukan post tanpa gambar.
+            if image_path:
+                file_input = page.locator('input[type="file"]').first
+                file_input.wait_for(state="attached", timeout=10000)
+                file_input.set_input_files(str(image_path))
+                print(f"[*] Gambar diupload: {Path(image_path).name}")
+                time.sleep(6)   # gambar gede butuh waktu
 
             # ── 4. Klik Post ──
-            valid_btns = ["Post", "Posting", "Kirim"]
             dialog = page.locator('div[role="dialog"]').first
             container = dialog if dialog.is_visible() else page
-            post_btns = [b for b in container.locator('div[role="button"], button').all()
-                         if b.inner_text().strip() in valid_btns]
-            if not post_btns:
-                post_btns = [b for b in page.locator('div[role="button"], button').all()
-                             if b.inner_text().strip() in valid_btns]
+            post_btns = _post_buttons(container) or _post_buttons(page)
 
             if not post_btns:
                 browser.close()
@@ -157,44 +267,28 @@ def post_to_threads(main_text, reply_text=None, image_path=None):
                                   "Tombol Post tidak ditemukan")
 
             target_btn = post_btns[-1]
-            target_btn.click()
             clicked_post = True          # <- mulai dari sini, status jadi UNKNOWN kalau gagal
+            target_btn.click()
             print("[*] Tombol Post diklik, menunggu konfirmasi...")
             time.sleep(8)
 
-            # ── 5. Reply link affiliate ──
-            if reply_text:
-                try:
-                    print("[*] Kirim reply link...")
-                    page.goto("https://www.threads.com/@bifrost333",
-                              wait_until="domcontentloaded")
-                    time.sleep(3)
-
-                    reply_btn = page.locator(
-                        'svg[aria-label="Reply"], svg[aria-label="Balas"]').first
-                    if reply_btn.is_visible():
-                        reply_btn.click(force=True)
-                        time.sleep(2)
-                        reply_editor = page.locator('div[contenteditable="true"]').last
-                        reply_editor.click()
-                        page.keyboard.type(reply_text, delay=10)
-                        time.sleep(1)
-
-                        rbtns = [b for b in page.locator(
-                            'div[role="button"], button').all()
-                            if b.inner_text().strip() in valid_btns]
-                        if rbtns:
-                            rbtns[-1].click()
-                            print("[✓] Reply terkirim")
-                            time.sleep(4)
-                except Exception as e:
-                    print(f"[!] Reply gagal (post utama tetap sukses): {e}")
-
-            # ── 6. Simpan session ──
+            # ── 5. Pastiin beneran tayang ──
             context.storage_state(path=str(SESSION_FILE))
-            browser.close()
+            found, url = _find_post(page, main_text)
+            if not found:
+                browser.close()
+                return PostResult(PostResult.UNKNOWN,
+                                  "Tombol Post udah diklik, tapi post gak kelihatan di profil")
 
-            return PostResult(PostResult.POSTED, "Post berhasil dikirim")
+            # ── 6. Reply link affiliate, ke post yang tadi (bukan post teratas) ──
+            reply_ok = None
+            if reply_text:
+                print("[*] Kirim reply link...")
+                reply_ok = _send_reply(page, url, reply_text) if url else False
+
+            browser.close()
+            return PostResult(PostResult.POSTED, "Post tayang di profil",
+                              url=url, reply_ok=reply_ok)
 
         except Exception as e:
             # Kalau error SETELAH klik Post -> status tidak pasti
@@ -232,8 +326,7 @@ def verify_latest_post(expected_snippet, timeout=30):
         return None
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", headless=True,
-                                    args=get_browser_args())
+        browser = _launch(p)
         context = browser.new_context(
             storage_state=str(SESSION_FILE),
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -244,12 +337,7 @@ def verify_latest_post(expected_snippet, timeout=30):
         )
         page = context.new_page()
         try:
-            page.goto("https://www.threads.com/@bifrost333",
-                      wait_until="domcontentloaded")
-            time.sleep(5)
-            body = page.inner_text("body")
-            snippet = expected_snippet[:60].strip()
-            found = snippet.lower() in body.lower()
+            found, _ = _find_post(page, expected_snippet)
             browser.close()
             return found
         except Exception:
@@ -260,16 +348,33 @@ def verify_latest_post(expected_snippet, timeout=30):
             return None
 
 
-if __name__ == "__main__":
-    import sys
-    text = ("baju selemari penuh tapi tiap mau pergi ngerasanya ga punya baju "
-            "sama sekali wkwk ujung-ujungnya pake kaos item sama celana itu-itu lagi")
-    img = None
-    if len(sys.argv) > 1:
-        text = sys.argv[1]
-    if len(sys.argv) > 2:
-        img = sys.argv[2]
+def login():
+    """Buka browser, lo login manual, session disimpan."""
+    with sync_playwright() as p:
+        browser = _launch(p, headless=False)
+        context = browser.new_context(locale="id-ID")
+        page = context.new_page()
+        page.goto(f"{BASE_URL}/login")
+        input("Login di browser sampai beranda muncul, lalu tekan Enter di sini... ")
+        context.storage_state(path=str(SESSION_FILE))
+        browser.close()
+    print(f"[✓] Session disimpan: {SESSION_FILE.name}")
+    return 0
 
-    r = post_to_threads(main_text=text, image_path=img)
+
+def main(argv):
+    if argv == ["--login"]:
+        return login()
+    # argumen "--xxx" jangan sampai kepost sebagai caption
+    if not argv or len(argv) > 2 or argv[0].startswith("-"):
+        print("Cara pakai:\n  python poster.py --login\n"
+              "  python poster.py \"caption\" [gambar.jpg]   # LANGSUNG posting")
+        return 2
+    r = post_to_threads(main_text=argv[0],
+                        image_path=argv[1] if len(argv) > 1 else None)
     print("RESULT:", r)
-    sys.exit(0 if r.ok else 1)
+    return 0 if r.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

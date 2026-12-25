@@ -299,7 +299,7 @@ def post_selected_proposal(option_num: int = 1) -> bool:
 
     print(f"[*] Posting pilihan {option_num} (Prop ID: {prop_id})...")
     from poster import post_to_threads
-    success = post_to_threads(main_text=main_text, reply_text=reply_text)
+    success = post_to_threads(main_text=main_text, reply_text=reply_text).ok
 
     if success:
         cur.execute("UPDATE cron_proposals SET status = 'posted' WHERE id = ?", (prop_id,))
